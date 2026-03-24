@@ -43,7 +43,12 @@ def _load_config_file(
     return False
 
 
-@functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
+# Module-level cache dict replaces function-attribute hasattr pattern and
+# @functools.lru_cache, both of which are incompatible with torch.compile
+# fullgraph=True (dynamo cannot trace hasattr on functions or lru_cache).
+_gemm_config_cache = {}
+
+
 def _get_gemm_config_cached(
     config_name: str,
     M: int,
@@ -67,19 +72,16 @@ def _get_gemm_config_cached(
         and all(x < y for x, y in zip(bounds, bounds[1:]))
     ), "When provided, bounds must be a non-empty tuple of strictly increasing positive numbers."
 
-    if not hasattr(_get_gemm_config_cached, "_config_cache"):
-        _get_gemm_config_cached._config_cache = {}
-
     dev = arch_info.get_arch()
     cache_key = f"{dev}_{config_name}"
 
-    if cache_key not in _get_gemm_config_cached._config_cache:
-        _get_gemm_config_cached._config_cache[cache_key] = {}
+    if cache_key not in _gemm_config_cache:
+        _gemm_config_cache[cache_key] = {}
 
         # Load default config (must exist)
         fpath = f"{AITER_TRITON_CONFIGS_PATH}/gemm/{dev}-{config_name}.json"
         _load_config_file(
-            _get_gemm_config_cached._config_cache,
+            _gemm_config_cache,
             cache_key,
             fpath,
             "default",
@@ -91,10 +93,10 @@ def _get_gemm_config_cached(
     # Handle custom specialized filename (for fused kernels with multiple N dims)
     if specialized_filename is not None:
         spec_key = specialized_filename
-        if spec_key not in _get_gemm_config_cached._config_cache[cache_key]:
+        if spec_key not in _gemm_config_cache[cache_key]:
             fpath = f"{AITER_TRITON_CONFIGS_PATH}/gemm/{dev}-{config_name}-{specialized_filename}.json"
             if _load_config_file(
-                _get_gemm_config_cached._config_cache, cache_key, fpath, spec_key
+                _gemm_config_cache, cache_key, fpath, spec_key
             ):
                 config_dict_key = spec_key
         else:
@@ -102,19 +104,19 @@ def _get_gemm_config_cached(
 
     elif N is not None and K is not None:
         nk_key = f"{N}_{K}"
-        if nk_key not in _get_gemm_config_cached._config_cache[cache_key]:
+        if nk_key not in _gemm_config_cache[cache_key]:
             # load specialized config
             fpath = (
                 f"{AITER_TRITON_CONFIGS_PATH}/gemm/{dev}-{config_name}-N={N}-K={K}.json"
             )
             if _load_config_file(
-                _get_gemm_config_cached._config_cache, cache_key, fpath, nk_key
+                _gemm_config_cache, cache_key, fpath, nk_key
             ):
                 config_dict_key = nk_key
         else:
             config_dict_key = nk_key
 
-    config_dict = _get_gemm_config_cached._config_cache[cache_key][config_dict_key]
+    config_dict = _gemm_config_cache[cache_key][config_dict_key]
 
     # use standard bounds unless custom bounds are passed
     search_bounds = bounds if bounds is not None else STANDARD_M_BOUNDS
@@ -174,7 +176,9 @@ def get_gemm_config(
     config, is_tuned = _get_gemm_config_cached(
         config_name, M, N, K, bounds, specialized_filename
     )
-    return copy.deepcopy(config), is_tuned
+    # Use dict() instead of copy.deepcopy() — deepcopy is incompatible with
+    # torch.compile fullgraph=True (dynamo cannot trace copy.deepcopy).
+    return dict(config), is_tuned
 
 
 def add_default_gemm_config_params(config: dict) -> dict:

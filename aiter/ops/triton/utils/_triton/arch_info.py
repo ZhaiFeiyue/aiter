@@ -1,20 +1,21 @@
 import triton
-from functools import lru_cache
 
-
-@lru_cache(maxsize=1)
-def get_arch():
+# Pre-compute arch at import time so torch.compile/dynamo does not need
+# to trace into triton's HIPDriver.get_current_target(), which is marked
+# as a skipped function by dynamo and causes fullgraph=True to fail.
+try:
+    _arch = triton.runtime.driver.active.get_current_target().arch
+except Exception:
     try:
-        arch = (
-            triton.runtime.driver.active.get_current_target().arch
-        )  # If running with torch
-    except RuntimeError:  # else running with JAX
         from jax._src.lib import gpu_triton as triton_kernel_call_lib
 
-        arch = triton_kernel_call_lib.get_arch_details("0")
-        arch = arch.split(":")[0]
+        _arch = triton_kernel_call_lib.get_arch_details("0").split(":")[0]
+    except Exception:
+        _arch = None
 
-    return arch
+
+def get_arch():
+    return _arch
 
 
 def is_fp4_avail():
